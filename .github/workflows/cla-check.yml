@@ -29,10 +29,10 @@ jobs:
     name: CLA
     runs-on: ubuntu-24.04
     permissions:
+      actions: write
       contents: write
       pull-requests: write
       issues: write
-      statuses: write
     steps:
       - name: Verify or record CLA signature
         uses: actions/github-script@v9
@@ -66,10 +66,11 @@ jobs:
 
             let prNumber = null
             let isSignAction = false
+            let isRecheck = false
             let signer = null
             let signComment = null
 
-            if (context.eventName === 'pull_request_target') {
+            if (context.eventName === 'pull_request') {
               prNumber = context.payload.pull_request?.number
             } else if (context.eventName === 'issue_comment') {
               if (!context.payload.issue?.pull_request) {
@@ -87,7 +88,7 @@ jobs:
                 .replace(/\s+/g, ' ')
                 .trim()
                 .replace(/\.$/, '')
-              const isRecheck = /^recheck$/i.test(cleaned)
+              isRecheck = /^recheck$/i.test(cleaned)
               isSignAction = cleaned.toLowerCase() === SIGN_PHRASE.toLowerCase()
               if (!isSignAction && !isRecheck) {
                 return
@@ -113,7 +114,6 @@ jobs:
               return
             }
 
-            // Collect PR opener and all GitHub-linked commit authors.
             const contributors = new Map()
             if (pr.user && !isExempt(pr.user)) {
               contributors.set(String(pr.user.id), pr.user.login)
@@ -274,54 +274,77 @@ jobs:
               }
             }
 
-            const allComments = await github.paginate(github.rest.issues.listComments, {
-              owner,
-              repo,
-              issue_number: prNumber,
-              per_page: 100
-            })
-            const botComment = allComments.find((c) => (c.body || '').includes(COMMENT_MARKER))
-
-            if (unsigned.length === 0) {
-              await github.rest.repos.createCommitStatus({
-                owner,
-                repo,
-                sha: pr.head.sha,
-                state: 'success',
-                context: 'CLA',
-                description: 'All contributors have signed the CLA',
-                target_url: claUrl
-              })
-
-              if (botComment) {
-                const body = [
-                  COMMENT_MARKER,
-                  `Thank you! All contributors on this pull request have signed the [KettuAI CLA](${claUrl}).`,
-                  '',
-                  `感谢！本 PR 的所有贡献者均已签署 [KettuAI CLA](${claUrl})。`
-                ].join('\n')
-                await github.rest.issues.updateComment({
+            const upsertComment = async (body) => {
+              try {
+                const allComments = await github.paginate(github.rest.issues.listComments, {
                   owner,
                   repo,
-                  comment_id: botComment.id,
-                  body
+                  issue_number: prNumber,
+                  per_page: 100
                 })
+                const existing = allComments.find((c) => (c.body || '').includes(COMMENT_MARKER))
+                if (existing) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existing.id,
+                    body
+                  })
+                } else {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: prNumber,
+                    body
+                  })
+                }
+              } catch (err) {
+                core.info(`Skipping PR comment update (likely read-only fork token): ${err.message}`)
+              }
+            }
+
+            if (unsigned.length === 0) {
+              core.info('All contributors have signed the CLA (or are allowlisted).')
+
+              if (context.eventName === 'issue_comment') {
+                await upsertComment(
+                  [
+                    COMMENT_MARKER,
+                    `Thank you! All contributors on this pull request have signed the [KettuAI CLA](${claUrl}).`,
+                    '',
+                    `感谢！本 PR 的所有贡献者均已签署 [KettuAI CLA](${claUrl})。`
+                  ].join('\n')
+                )
+
+                // Re-run the latest pull_request CLA workflow run so the required check turns green.
+                try {
+                  const { data: runs } = await github.rest.actions.listWorkflowRunsForRepo({
+                    owner,
+                    repo,
+                    head_sha: pr.head.sha,
+                    event: 'pull_request',
+                    per_page: 20
+                  })
+                  const claRun = runs.workflow_runs.find(
+                    (r) => r.path === '.github/workflows/cla.yml' && r.status === 'completed'
+                  )
+                  if (claRun) {
+                    await github.rest.actions.reRunWorkflow({
+                      owner,
+                      repo,
+                      run_id: claRun.id
+                    })
+                    core.info(`Triggered rerun of CLA check workflow run #${claRun.id}.`)
+                  }
+                } catch (err) {
+                  core.warning(`Could not automatically rerun CLA check: ${err.message}`)
+                }
               }
               return
             }
 
-            await github.rest.repos.createCommitStatus({
-              owner,
-              repo,
-              sha: pr.head.sha,
-              state: 'failure',
-              context: 'CLA',
-              description: 'Contributor License Agreement signature required',
-              target_url: claUrl
-            })
-
             const mentions = unsigned.map((u) => `@${u}`).join(', ')
-            const body = [
+            const instructions = [
               COMMENT_MARKER,
               `Thank you for your contribution! Before this pull request can be merged, ${mentions} must sign the [KettuAI Contributor License Agreement (CLA)](${claUrl}).`,
               '',
@@ -342,18 +365,11 @@ jobs:
               '<sub>You can also comment `recheck` to re-run this check.</sub>'
             ].join('\n')
 
-            if (botComment) {
-              await github.rest.issues.updateComment({
-                owner,
-                repo,
-                comment_id: botComment.id,
-                body
-              })
-            } else {
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number: prNumber,
-                body
-              })
+            await upsertComment(instructions)
+            await core.summary.addRaw(instructions).write()
+
+            if (context.eventName === 'pull_request') {
+              core.setFailed(
+                `CLA signature required for ${mentions}. Review ${claUrl} and comment "${SIGN_PHRASE}" on this PR.`
+              )
             }
