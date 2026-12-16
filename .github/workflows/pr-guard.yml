@@ -1,0 +1,71 @@
+name: PR Guard
+
+on:
+  workflow_call:
+    inputs:
+      expected_base:
+        description: Expected base branch for regular pull requests
+        type: string
+        default: 'dev'
+      allow_release_promotion:
+        description: Allow dev -> main release promotion pull requests from the same repository
+        type: boolean
+        default: true
+
+jobs:
+  pr-guard:
+    name: PR Guard
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Validate target branch and PR title
+        uses: actions/github-script@v9
+        env:
+          EXPECTED_BASE: ${{ inputs.expected_base }}
+          ALLOW_RELEASE_PROMOTION: ${{ inputs.allow_release_promotion }}
+        with:
+          script: |
+            const pr = context.payload.pull_request
+            if (!pr) return
+
+            const expectedBase = process.env.EXPECTED_BASE || 'dev'
+            const allowReleasePromotion = process.env.ALLOW_RELEASE_PROMOTION === 'true'
+            const fullRepo = `${context.repo.owner}/${context.repo.repo}`
+            const isSameRepo = pr.head.repo?.full_name === fullRepo
+            const isReleasePromotion =
+              allowReleasePromotion &&
+              isSameRepo &&
+              pr.base.ref === 'main' &&
+              pr.head.ref === 'dev'
+
+            if (isReleasePromotion) {
+              core.info('Release promotion PR (dev -> main) allowed.')
+              return
+            }
+
+            const errors = []
+
+            if (expectedBase === 'dev' && pr.base.ref === 'main') {
+              errors.push(
+                'Pull requests must target the `dev` branch instead of `main`. Please edit this PR and change the base branch to `dev`.'
+              )
+            }
+
+            const title = (pr.title || '').trim()
+            const conventionalRe =
+              /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .{1,100}$/
+            if (!conventionalRe.test(title)) {
+              errors.push(
+                `PR title "${title}" must follow Conventional Commits 1.0.0 in English (e.g. "fix(ui): avoid duplicate toast on reconnect").`
+              )
+            }
+
+            if (errors.length > 0) {
+              for (const msg of errors) {
+                core.error(msg)
+              }
+              core.setFailed(errors.join(' '))
+            } else {
+              core.info('PR target branch and title checks passed.')
+            }

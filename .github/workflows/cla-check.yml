@@ -1,0 +1,359 @@
+name: CLA Check
+
+on:
+  workflow_call:
+    inputs:
+      cla_version:
+        description: Version string recorded in signature entries
+        type: string
+        default: '1.0'
+      cla_url:
+        description: Public URL to the CLA document
+        type: string
+        default: 'https://github.com/KettuAI/.github/blob/main/CLA.md'
+      signatures_branch:
+        description: Dedicated orphan branch in the caller repository storing signatures
+        type: string
+        default: 'cla-signatures'
+      signatures_path:
+        description: JSON file path inside signatures_branch
+        type: string
+        default: 'signatures/cla-v1.json'
+      allowlist:
+        description: Comma-separated GitHub logins exempt from signing
+        type: string
+        default: 'Amigoer,github-actions[bot],dependabot[bot],renovate[bot]'
+
+jobs:
+  cla:
+    name: CLA
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      statuses: write
+    steps:
+      - name: Verify or record CLA signature
+        uses: actions/github-script@v9
+        env:
+          CLA_VERSION: ${{ inputs.cla_version }}
+          CLA_URL: ${{ inputs.cla_url }}
+          SIGNATURES_BRANCH: ${{ inputs.signatures_branch }}
+          SIGNATURES_PATH: ${{ inputs.signatures_path }}
+          ALLOWLIST: ${{ inputs.allowlist }}
+        with:
+          script: |
+            const { owner, repo } = context.repo
+            const claVersion = process.env.CLA_VERSION || '1.0'
+            const claUrl = process.env.CLA_URL
+            const signaturesBranch = process.env.SIGNATURES_BRANCH || 'cla-signatures'
+            const signaturesPath = process.env.SIGNATURES_PATH || 'signatures/cla-v1.json'
+            const allowlist = new Set(
+              (process.env.ALLOWLIST || '')
+                .split(',')
+                .map((s) => s.trim().toLowerCase())
+                .filter(Boolean)
+            )
+            const SIGN_PHRASE = 'I have read the CLA Document and I hereby sign the CLA'
+            const COMMENT_MARKER = '<!-- kettu-cla-check -->'
+
+            const isExempt = (user) => {
+              if (!user || !user.login) return true
+              if (user.type === 'Bot') return true
+              return allowlist.has(user.login.toLowerCase())
+            }
+
+            let prNumber = null
+            let isSignAction = false
+            let signer = null
+            let signComment = null
+
+            if (context.eventName === 'pull_request_target') {
+              prNumber = context.payload.pull_request?.number
+            } else if (context.eventName === 'issue_comment') {
+              if (!context.payload.issue?.pull_request) {
+                core.info('Comment is not on a pull request; skipping.')
+                return
+              }
+              const comment = context.payload.comment
+              if (!comment || comment.user?.type === 'Bot') {
+                return
+              }
+              const cleaned = (comment.body || '')
+                .split(/\r?\n/)
+                .filter((line) => !line.trim().startsWith('>'))
+                .join(' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .replace(/\.$/, '')
+              const isRecheck = /^recheck$/i.test(cleaned)
+              isSignAction = cleaned.toLowerCase() === SIGN_PHRASE.toLowerCase()
+              if (!isSignAction && !isRecheck) {
+                return
+              }
+              prNumber = context.payload.issue.number
+              signer = comment.user
+              signComment = comment
+            } else {
+              core.info(`Unsupported event ${context.eventName}; skipping.`)
+              return
+            }
+
+            if (!prNumber) return
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: prNumber
+            })
+
+            if (pr.state !== 'open') {
+              core.info(`PR #${prNumber} is not open; skipping.`)
+              return
+            }
+
+            // Collect PR opener and all GitHub-linked commit authors.
+            const contributors = new Map()
+            if (pr.user && !isExempt(pr.user)) {
+              contributors.set(String(pr.user.id), pr.user.login)
+            }
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner,
+              repo,
+              pull_number: prNumber,
+              per_page: 100
+            })
+            for (const c of commits) {
+              if (c.author && !isExempt(c.author)) {
+                contributors.set(String(c.author.id), c.author.login)
+              }
+            }
+
+            const loadSignatures = async () => {
+              try {
+                const { data } = await github.rest.repos.getContent({
+                  owner,
+                  repo,
+                  path: signaturesPath,
+                  ref: signaturesBranch
+                })
+                const raw = Buffer.from(data.content, 'base64').toString('utf8')
+                const parsed = JSON.parse(raw)
+                return {
+                  exists: true,
+                  sha: data.sha,
+                  signedContributors: Array.isArray(parsed.signedContributors)
+                    ? parsed.signedContributors
+                    : []
+                }
+              } catch (err) {
+                if (err.status === 404) {
+                  return { exists: false, sha: null, signedContributors: [] }
+                }
+                throw err
+              }
+            }
+
+            const hasSigned = (list, id, login) =>
+              list.some(
+                (entry) =>
+                  String(entry.id) === String(id) ||
+                  (entry.name && entry.name.toLowerCase() === login.toLowerCase())
+              )
+
+            const saveSignature = async (user, comment) => {
+              for (let attempt = 0; attempt < 2; attempt++) {
+                const current = await loadSignatures()
+                if (hasSigned(current.signedContributors, user.id, user.login)) {
+                  return current.signedContributors
+                }
+
+                const nextList = [
+                  ...current.signedContributors,
+                  {
+                    name: user.login,
+                    id: user.id,
+                    pullRequestNo: prNumber,
+                    claVersion,
+                    created_at: new Date().toISOString(),
+                    commentId: comment.id,
+                    commentUrl: comment.html_url
+                  }
+                ]
+                const contentStr = JSON.stringify({ signedContributors: nextList }, null, 2) + '\n'
+                const commitMessage = `chore(cla): record CLA signature for ${user.login} (#${prNumber})`
+
+                let branchExists = false
+                try {
+                  await github.rest.git.getRef({
+                    owner,
+                    repo,
+                    ref: `heads/${signaturesBranch}`
+                  })
+                  branchExists = true
+                } catch (err) {
+                  if (err.status !== 404) throw err
+                }
+
+                try {
+                  if (!branchExists) {
+                    const { data: blob } = await github.rest.git.createBlob({
+                      owner,
+                      repo,
+                      content: contentStr,
+                      encoding: 'utf-8'
+                    })
+                    const { data: tree } = await github.rest.git.createTree({
+                      owner,
+                      repo,
+                      tree: [
+                        {
+                          path: signaturesPath,
+                          mode: '100644',
+                          type: 'blob',
+                          sha: blob.sha
+                        }
+                      ]
+                    })
+                    const { data: commit } = await github.rest.git.createCommit({
+                      owner,
+                      repo,
+                      message: commitMessage,
+                      tree: tree.sha,
+                      parents: []
+                    })
+                    await github.rest.git.createRef({
+                      owner,
+                      repo,
+                      ref: `refs/heads/${signaturesBranch}`,
+                      sha: commit.sha
+                    })
+                  } else {
+                    await github.rest.repos.createOrUpdateFileContents({
+                      owner,
+                      repo,
+                      branch: signaturesBranch,
+                      path: signaturesPath,
+                      message: commitMessage,
+                      content: Buffer.from(contentStr, 'utf8').toString('base64'),
+                      ...(current.sha ? { sha: current.sha } : {})
+                    })
+                  }
+                  return nextList
+                } catch (err) {
+                  if ((err.status === 409 || err.status === 422) && attempt === 0) {
+                    continue
+                  }
+                  throw err
+                }
+              }
+              return (await loadSignatures()).signedContributors
+            }
+
+            let signedList = (await loadSignatures()).signedContributors
+
+            if (isSignAction && signer && !isExempt(signer) && contributors.has(String(signer.id))) {
+              signedList = await saveSignature(signer, signComment)
+              try {
+                await github.rest.reactions.createForIssueComment({
+                  owner,
+                  repo,
+                  comment_id: signComment.id,
+                  content: '+1'
+                })
+              } catch {
+                // Non-fatal if reaction fails.
+              }
+            }
+
+            const unsigned = []
+            for (const [id, login] of contributors.entries()) {
+              if (!hasSigned(signedList, id, login)) {
+                unsigned.push(login)
+              }
+            }
+
+            const allComments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: prNumber,
+              per_page: 100
+            })
+            const botComment = allComments.find((c) => (c.body || '').includes(COMMENT_MARKER))
+
+            if (unsigned.length === 0) {
+              await github.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha: pr.head.sha,
+                state: 'success',
+                context: 'CLA',
+                description: 'All contributors have signed the CLA',
+                target_url: claUrl
+              })
+
+              if (botComment) {
+                const body = [
+                  COMMENT_MARKER,
+                  `Thank you! All contributors on this pull request have signed the [KettuAI CLA](${claUrl}).`,
+                  '',
+                  `感谢！本 PR 的所有贡献者均已签署 [KettuAI CLA](${claUrl})。`
+                ].join('\n')
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: botComment.id,
+                  body
+                })
+              }
+              return
+            }
+
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: pr.head.sha,
+              state: 'failure',
+              context: 'CLA',
+              description: 'Contributor License Agreement signature required',
+              target_url: claUrl
+            })
+
+            const mentions = unsigned.map((u) => `@${u}`).join(', ')
+            const body = [
+              COMMENT_MARKER,
+              `Thank you for your contribution! Before this pull request can be merged, ${mentions} must sign the [KettuAI Contributor License Agreement (CLA)](${claUrl}).`,
+              '',
+              'To sign, please review the CLA and reply to this pull request with the exact sentence below:',
+              '',
+              '```text',
+              SIGN_PHRASE,
+              '```',
+              '',
+              '---',
+              '',
+              `感谢你的贡献！在合并本 PR 之前，请 ${mentions} 阅读 [KettuAI 贡献者许可协议（CLA）](${claUrl}) 并在本 PR 下直接回复以下完整英文句子完成签署（每个仓库只需签署一次）：`,
+              '',
+              '```text',
+              SIGN_PHRASE,
+              '```',
+              '',
+              '<sub>You can also comment `recheck` to re-run this check.</sub>'
+            ].join('\n')
+
+            if (botComment) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: botComment.id,
+                body
+              })
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: prNumber,
+                body
+              })
+            }
