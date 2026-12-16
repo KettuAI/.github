@@ -61,6 +61,32 @@ jobs:
               )
             }
 
+            const author = (pr.user?.login || '').toLowerCase()
+            const isMaintainerOrBot =
+              author === 'amigoer' ||
+              pr.user?.type === 'Bot' ||
+              author.endsWith('[bot]')
+            if (!isMaintainerOrBot) {
+              const strippedBody = (pr.body || '')
+                .replace(/<!--[\s\S]*?-->/g, '')
+                .split(/\r?\n/)
+                .filter((line) => {
+                  const t = line.trim()
+                  if (!t) return false
+                  if (/^#{1,6}\s/.test(t)) return false
+                  if (/^-\s*\[[ xX]\]\s/.test(t)) return false
+                  if (/^(Closes|Fixes|Refs)\s*#?\s*$/i.test(t)) return false
+                  return true
+                })
+                .join(' ')
+                .trim()
+              if (strippedBody.length < 20) {
+                errors.push(
+                  'Please fill in the PR description: explain how logic changes work and how you verified end-to-end results, and attach Before/After screenshots or a recording for any UI change.'
+                )
+              }
+            }
+
             if (errors.length > 0) {
               for (const msg of errors) {
                 core.error(msg)
