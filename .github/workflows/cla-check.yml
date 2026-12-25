@@ -87,6 +87,10 @@ jobs:
                 .join(' ')
                 .replace(/\s+/g, ' ')
                 .trim()
+                // People often mention a maintainer before or after the sentence.
+                .replace(/^(?:@[a-z\d-]+[\s,:]*)+/i, '')
+                .replace(/(?:[\s,]{0,3}@[a-z\d-]+)+$/i, '')
+                .trim()
                 .replace(/\.$/, '')
               isRecheck = /^recheck$/i.test(cleaned)
               isSignAction = cleaned.toLowerCase() === SIGN_PHRASE.toLowerCase()
