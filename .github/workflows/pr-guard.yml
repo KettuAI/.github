@@ -11,6 +11,18 @@ on:
         description: Allow dev -> main release promotion pull requests from the same repository
         type: boolean
         default: true
+      max_open:
+        description: Open pull requests one outside contributor may have in a repository
+        type: number
+        default: 5
+      small_change:
+        description: Changed lines up to which an outside pull request needs no approved issue
+        type: number
+        default: 50
+      rules_since:
+        description: Pull requests opened before this time are exempt from the limit and the issue rule
+        type: string
+        default: '2026-12-29T00:00:00Z'
 
 jobs:
   pr-guard:
@@ -19,11 +31,14 @@ jobs:
     permissions:
       pull-requests: read
     steps:
-      - name: Validate target branch and PR title
+      - name: Validate the pull request
         uses: actions/github-script@v9
         env:
           EXPECTED_BASE: ${{ inputs.expected_base }}
           ALLOW_RELEASE_PROMOTION: ${{ inputs.allow_release_promotion }}
+          MAX_OPEN: ${{ inputs.max_open }}
+          SMALL_CHANGE: ${{ inputs.small_change }}
+          RULES_SINCE: ${{ inputs.rules_since }}
         with:
           script: |
             const pr = context.payload.pull_request
@@ -75,6 +90,8 @@ jobs:
                   if (!t) return false
                   if (/^#{1,6}\s/.test(t)) return false
                   if (/^-\s*\[[ xX]\]\s/.test(t)) return false
+                  // The template's empty comparison table is not a description.
+                  if (/^\|[\s|:-]*\|$/.test(t) || /^\|\s*Before\s*\|\s*After\s*\|$/i.test(t)) return false
                   if (/^(Closes|Fixes|Refs)\s*#?\s*$/i.test(t)) return false
                   return true
                 })
@@ -85,6 +102,55 @@ jobs:
                   'Please fill in the PR description: explain how logic changes work and how you verified end-to-end results, and attach Before/After screenshots or a recording for any UI change.'
                 )
               }
+
+              if (new Date(pr.created_at) >= new Date(process.env.RULES_SINCE)) {
+                const { owner, repo } = context.repo
+
+                // Older pull requests keep their place, so only the ones past the limit fail.
+                const maxOpen = Number(process.env.MAX_OPEN)
+                const open = await github.paginate(github.rest.pulls.list, {
+                  owner,
+                  repo,
+                  state: 'open',
+                  per_page: 100
+                })
+                const earlier = open.filter((p) => p.user?.id === pr.user.id && p.number < pr.number)
+                if (earlier.length >= maxOpen) {
+                  errors.push(
+                    `You already have ${earlier.length} earlier open pull requests here, and the limit is ${maxOpen}. Please finish or close some first, then edit this description to run the check again.`
+                  )
+                }
+
+                const isDocs = /^docs(\(|!|:)/.test(title)
+                const isSmall = pr.additions + pr.deletions <= Number(process.env.SMALL_CHANGE)
+                if (!isDocs && !isSmall) {
+                  const text = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '')
+                  const refRe =
+                    /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?):?\s+(?:https:\/\/github\.com\/KettuAI\/([\w.-]+)\/issues\/|KettuAI\/([\w.-]+)#|#)(\d+)\b/gi
+                  const refs = [...text.matchAll(refRe)]
+                    .slice(0, 10)
+                    .map((m) => ({ repo: m[1] || m[2] || repo, issue_number: Number(m[3]) }))
+                  const approved = ['ready', 'good first issue', 'help wanted']
+                  let isApproved = false
+                  for (const ref of refs) {
+                    try {
+                      const { data: issue } = await github.rest.issues.get({ owner, ...ref })
+                      if (issue.pull_request) continue
+                      if (issue.labels.some((l) => approved.includes(l.name || l))) {
+                        isApproved = true
+                        break
+                      }
+                    } catch (err) {
+                      if (err.status !== 404 && err.status !== 410) throw err
+                    }
+                  }
+                  if (!isApproved) {
+                    errors.push(
+                      `A change of more than ${process.env.SMALL_CHANGE} lines needs an approved issue. Link one labeled "ready", "good first issue" or "help wanted" in the description, such as "Closes #123", or open an issue and wait for the maintainer to approve it.`
+                    )
+                  }
+                }
+              }
             }
 
             if (errors.length > 0) {
@@ -93,5 +159,5 @@ jobs:
               }
               core.setFailed(errors.join(' '))
             } else {
-              core.info('PR target branch and title checks passed.')
+              core.info('Pull request checks passed.')
             }
