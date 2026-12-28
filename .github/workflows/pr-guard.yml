@@ -20,7 +20,7 @@ on:
         type: number
         default: 50
       rules_since:
-        description: Pull requests opened before this time are exempt from the limit and the issue rule
+        description: Pull requests opened before this time are exempt from the limit, the issue rule and the UI comparison
         type: string
         default: '2026-12-29T00:00:00Z'
 
@@ -125,10 +125,47 @@ jobs:
                   )
                 }
 
+                const text = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '')
+
+                // Where each repository keeps what users see. Repositories without an interface are not listed.
+                const uiPaths = {
+                  Kettu: /^src\/(renderer\/src|shared\/theme-[^/]+)\/.*\.(tsx|css)$/,
+                  ios: /^Kettu(?![^/]*Tests\/)[^/]*\/.*\.swift$/,
+                  android: /^app\/src\/main\/(kotlin\/sh\/kettu\/android\/(ui|theme|widget)\/.*\.kt|res\/(drawable|layout|mipmap|values)[^/]*\/.*)$/,
+                  harmonyos: /^entry\/src\/main\/ets\/(components|pages|theme)\/.*\.ets$/,
+                  'browser-extension': /^src\/.*\.(css|html)$/
+                }[repo]
+                if (uiPaths) {
+                  const files = await github.paginate(github.rest.pulls.listFiles, {
+                    owner,
+                    repo,
+                    pull_number: pr.number,
+                    per_page: 100
+                  })
+                  const uiFile = files
+                    .map((f) => f.filename)
+                    .find((name) => uiPaths.test(name) && !/\.(test|spec|stories)\.tsx$/.test(name))
+                  const pictures = new Set(
+                    [
+                      ...text.matchAll(/!\[[^\]]*\]\(\s*<?(https?:\/\/[^\s)>]+)/g),
+                      ...text.matchAll(/<img\b[^>]*?\bsrc\s*=\s*["']?(https?:\/\/[^\s"'>]+)/gi)
+                    ].map((m) => m[1])
+                  )
+                  // GitHub writes an uploaded recording as a bare link on a line or in a table cell.
+                  const hasRecording =
+                    /(^|\|)\s*https:\/\/github\.com\/user-attachments\/assets\/[\w-]+\s*(\||$)/m.test(text) ||
+                    /https?:\/\/[^\s"')>]+\.(mp4|mov|webm)\b/i.test(text)
+                  const saysNoChange = /^[\s>*_-]*No visual change[*_]*\s*:[*_]*\s*\S.{9,}/im.test(text)
+                  if (uiFile && pictures.size < 2 && !hasRecording && !saysNoChange) {
+                    errors.push(
+                      `This changes the interface (${uiFile}), so the description needs a Before and an After picture, or a recording. If nothing users see changes, write a line "No visual change: <why>" instead; the reviewer checks it.`
+                    )
+                  }
+                }
+
                 const isDocs = /^docs(\(|!|:)/.test(title)
                 const isSmall = pr.additions + pr.deletions <= Number(process.env.SMALL_CHANGE)
                 if (!isDocs && !isSmall) {
-                  const text = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '')
                   const refRe =
                     /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?):?\s+(?:https:\/\/github\.com\/KettuAI\/([\w.-]+)\/issues\/|KettuAI\/([\w.-]+)#|#)(\d+)\b/gi
                   const refs = [...text.matchAll(refRe)]
