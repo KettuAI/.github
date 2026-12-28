@@ -41,8 +41,12 @@ jobs:
           RULES_SINCE: ${{ inputs.rules_since }}
         with:
           script: |
-            const pr = context.payload.pull_request
-            if (!pr) return
+            if (!context.payload.pull_request) return
+            // Read again, so that running the check once more sees an edited title, base or description.
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: context.payload.pull_request.number
+            })
 
             const expectedBase = process.env.EXPECTED_BASE || 'dev'
             const allowReleasePromotion = process.env.ALLOW_RELEASE_PROMOTION === 'true'
