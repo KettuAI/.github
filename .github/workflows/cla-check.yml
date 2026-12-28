@@ -4,9 +4,9 @@ on:
   workflow_call:
     inputs:
       cla_version:
-        description: Version string recorded in signature entries
+        description: Version recorded in signature entries; older signatures no longer pass
         type: string
-        default: '1.0'
+        default: '1.1'
       cla_url:
         description: Public URL to the CLA document
         type: string
@@ -23,6 +23,10 @@ on:
         description: Comma-separated GitHub logins exempt from signing
         type: string
         default: 'Amigoer,github-actions[bot],dependabot[bot],renovate[bot]'
+      tool_emails:
+        description: Comma-separated commit emails of coding tools, which are not people and cannot sign
+        type: string
+        default: 'noreply@github.com,noreply@anthropic.com,noreply@openai.com,codex@openai.com,cursoragent@cursor.com,copilot@github.com,noreply@opencode.ai,amp@ampcode.com,aider@aider.chat'
 
 jobs:
   cla:
@@ -42,24 +46,27 @@ jobs:
           SIGNATURES_BRANCH: ${{ inputs.signatures_branch }}
           SIGNATURES_PATH: ${{ inputs.signatures_path }}
           ALLOWLIST: ${{ inputs.allowlist }}
+          TOOL_EMAILS: ${{ inputs.tool_emails }}
         with:
           script: |
             const { owner, repo } = context.repo
-            const claVersion = process.env.CLA_VERSION || '1.0'
+            const claVersion = process.env.CLA_VERSION || '1.1'
             const claUrl = process.env.CLA_URL
             const signaturesBranch = process.env.SIGNATURES_BRANCH || 'cla-signatures'
             const signaturesPath = process.env.SIGNATURES_PATH || 'signatures/cla-v1.json'
-            const allowlist = new Set(
-              (process.env.ALLOWLIST || '')
-                .split(',')
-                .map((s) => s.trim().toLowerCase())
-                .filter(Boolean)
-            )
+            const parseList = (value) =>
+              new Set(
+                (value || '')
+                  .split(',')
+                  .map((s) => s.trim().toLowerCase())
+                  .filter(Boolean)
+              )
+            const allowlist = parseList(process.env.ALLOWLIST)
+            const toolEmails = parseList(process.env.TOOL_EMAILS)
             const SIGN_PHRASE = 'I have read the CLA Document and I hereby sign the CLA'
             const COMMENT_MARKER = '<!-- kettu-cla-check -->'
 
             const isExempt = (user) => {
-              if (!user || !user.login) return true
               if (user.type === 'Bot') return true
               return allowlist.has(user.login.toLowerCase())
             }
@@ -118,20 +125,84 @@ jobs:
               return
             }
 
+            // A release promotion only carries changes that passed this check on their way into dev.
+            const isSameRepo = pr.head.repo?.full_name === `${owner}/${repo}`
+            if (isSameRepo && pr.base.ref === 'main' && pr.head.ref === 'dev') {
+              core.info('Release promotion pull request (dev -> main); skipping.')
+              return
+            }
+
+            // Everyone whose signature is needed, by numeric account ID: logins can be renamed and reused.
             const contributors = new Map()
-            if (pr.user && !isExempt(pr.user)) {
+            // Commits naming someone who cannot be matched to a GitHub account, so nobody can sign for them.
+            const unlinkedCommits = new Set()
+
+            if (!isExempt(pr.user)) {
               contributors.set(String(pr.user.id), pr.user.login)
             }
-            const commits = await github.paginate(github.rest.pulls.listCommits, {
-              owner,
-              repo,
-              pull_number: prNumber,
-              per_page: 100
-            })
-            for (const c of commits) {
-              if (c.author && !isExempt(c.author)) {
-                contributors.set(String(c.author.id), c.author.login)
+
+            const addIdentity = (identity, oid) => {
+              const email = (identity?.email || '').trim().toLowerCase()
+              if (toolEmails.has(email)) return
+              if (/(?:\[bot\]|\+copilot)@users\.noreply\.github\.com$/.test(email)) return
+              const user = identity?.user
+              if (!user) {
+                unlinkedCommits.add(oid)
+              } else if (!isExempt(user)) {
+                contributors.set(String(user.databaseId), user.login)
               }
+            }
+
+            // GraphQL resolves Co-authored-by trailers to accounts, which the REST commit list does not.
+            let commitCount = 0
+            let cursor = null
+            do {
+              const result = await github.graphql(
+                `query ($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      commits(first: 100, after: $cursor) {
+                        pageInfo { hasNextPage endCursor }
+                        nodes {
+                          commit {
+                            abbreviatedOid
+                            authors(first: 100) {
+                              totalCount
+                              nodes { email user { databaseId login } }
+                            }
+                            committer { email user { databaseId login } }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }`,
+                { owner, repo, number: prNumber, cursor }
+              )
+              const page = result.repository.pullRequest.commits
+              for (const { commit } of page.nodes) {
+                commitCount++
+                for (const author of commit.authors.nodes) addIdentity(author, commit.abbreviatedOid)
+                if (commit.authors.totalCount > commit.authors.nodes.length) {
+                  unlinkedCommits.add(commit.abbreviatedOid)
+                }
+                addIdentity(commit.committer, commit.abbreviatedOid)
+              }
+              cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null
+            } while (cursor)
+
+            // GitHub lists at most 250 commits of a pull request; the rest would go unchecked.
+            if (commitCount < pr.commits) {
+              core.setFailed(
+                `Only ${commitCount} of ${pr.commits} commits could be checked. Please squash or split this pull request.`
+              )
+              return
+            }
+
+            // The maintainer's own branches may carry commits from a machine whose email is not linked.
+            if (unlinkedCommits.size > 0 && isSameRepo && isExempt(pr.user)) {
+              core.warning(`Commits without a linked GitHub account: ${[...unlinkedCommits].join(', ')}`)
+              unlinkedCommits.clear()
             }
 
             const loadSignatures = async () => {
@@ -159,17 +230,38 @@ jobs:
               }
             }
 
-            const hasSigned = (list, id, login) =>
+            const versionAtLeast = (version, required) => {
+              const a = String(version).split('.').map(Number)
+              const b = String(required).split('.').map(Number)
+              for (let i = 0; i < Math.max(a.length, b.length); i++) {
+                const diff = (a[i] || 0) - (b[i] || 0)
+                if (diff !== 0) return diff > 0
+              }
+              return true
+            }
+
+            const hasSigned = (list, id) =>
               list.some(
                 (entry) =>
-                  String(entry.id) === String(id) ||
-                  (entry.name && entry.name.toLowerCase() === login.toLowerCase())
+                  String(entry.id) === String(id) &&
+                  versionAtLeast(entry.claVersion || '1.0', claVersion)
               )
 
+            // The exact revision of the CLA that was signed, kept as evidence with the signature.
+            const readClaRevision = async () => {
+              const cla = { owner: 'KettuAI', repo: '.github' }
+              const [{ data: commits }, { data: file }] = await Promise.all([
+                github.rest.repos.listCommits({ ...cla, sha: 'main', path: 'CLA.md', per_page: 1 }),
+                github.rest.repos.getContent({ ...cla, ref: 'main', path: 'CLA.md' })
+              ])
+              return { claCommitSha: commits[0].sha, claDocumentSha: file.sha }
+            }
+
             const saveSignature = async (user, comment) => {
+              const claRevision = await readClaRevision()
               for (let attempt = 0; attempt < 2; attempt++) {
                 const current = await loadSignatures()
-                if (hasSigned(current.signedContributors, user.id, user.login)) {
+                if (hasSigned(current.signedContributors, user.id)) {
                   return current.signedContributors
                 }
 
@@ -178,8 +270,11 @@ jobs:
                   {
                     name: user.login,
                     id: user.id,
+                    repository: `${owner}/${repo}`,
                     pullRequestNo: prNumber,
+                    prHeadSha: pr.head.sha,
                     claVersion,
+                    ...claRevision,
                     created_at: new Date().toISOString(),
                     commentId: comment.id,
                     commentUrl: comment.html_url
@@ -273,7 +368,7 @@ jobs:
 
             const unsigned = []
             for (const [id, login] of contributors.entries()) {
-              if (!hasSigned(signedList, id, login)) {
+              if (!hasSigned(signedList, id)) {
                 unsigned.push(login)
               }
             }
@@ -307,7 +402,7 @@ jobs:
               }
             }
 
-            if (unsigned.length === 0) {
+            if (unsigned.length === 0 && unlinkedCommits.size === 0) {
               core.info('All contributors have signed the CLA (or are allowlisted).')
 
               if (context.eventName === 'issue_comment') {
@@ -348,23 +443,38 @@ jobs:
             }
 
             const mentions = unsigned.map((u) => `@${u}`).join(', ')
-            const instructions = [
-              COMMENT_MARKER,
-              `Thank you for your contribution! Before this pull request can be merged, ${mentions} must sign the [KettuAI Contributor License Agreement (CLA)](${claUrl}).`,
+            const commitList = [...unlinkedCommits].map((oid) => `\`${oid}\``).join(', ')
+            const signInstructions = [
+              `Thank you for your contribution! Before this pull request can be merged, ${mentions} must sign the [KettuAI Contributor License Agreement (CLA) v${claVersion}](${claUrl}). A signature of an earlier version needs to be renewed once.`,
               '',
-              'To sign, please review the CLA and reply to this pull request with the exact sentence below:',
+              'To sign, please read the CLA and reply to this pull request with the exact sentence below:',
               '',
               '```text',
               SIGN_PHRASE,
               '```',
+              '',
+              'Without a signature this pull request cannot be merged and may be closed.',
               '',
               '---',
               '',
-              `感谢你的贡献！在合并本 PR 之前，请 ${mentions} 阅读 [KettuAI 贡献者许可协议（CLA）](${claUrl}) 并在本 PR 下直接回复以下完整英文句子完成签署（每个仓库只需签署一次）：`,
+              `感谢你的贡献！在合并本 PR 之前，请 ${mentions} 阅读 [KettuAI 贡献者许可协议（CLA）v${claVersion}](${claUrl})，并在本 PR 下直接回复以下完整英文句子完成签署（每个仓库每个版本只需签署一次，签过旧版的需要重新签一次）：`,
               '',
               '```text',
               SIGN_PHRASE,
               '```',
+              '',
+              '未签署的 PR 无法合并，并可能被关闭。'
+            ]
+            const unlinkedInstructions = [
+              `These commits name an author, co-author or committer whose email is not linked to a GitHub account, so their signature cannot be checked: ${commitList}. Please [link the email](https://docs.github.com/en/account-and-profile/how-tos/email-preferences/adding-an-email-address-to-your-github-account) to the account, or correct the commits and push again.`,
+              '',
+              `以下提交的作者、共同作者或提交者邮箱没有关联 GitHub 账号，无法核对签署情况：${commitList}。请在 GitHub 账号中添加该邮箱，或修正提交后重新推送。`
+            ]
+            const instructions = [
+              COMMENT_MARKER,
+              ...(unsigned.length > 0 ? signInstructions : []),
+              ...(unsigned.length > 0 && unlinkedCommits.size > 0 ? ['', '---', ''] : []),
+              ...(unlinkedCommits.size > 0 ? unlinkedInstructions : []),
               '',
               '<sub>You can also comment `recheck` to re-run this check.</sub>'
             ].join('\n')
@@ -373,7 +483,16 @@ jobs:
             await core.summary.addRaw(instructions).write()
 
             if (context.eventName === 'pull_request') {
-              core.setFailed(
-                `CLA signature required for ${mentions}. Review ${claUrl} and comment "${SIGN_PHRASE}" on this PR.`
-              )
+              const problems = []
+              if (unsigned.length > 0) {
+                problems.push(
+                  `CLA v${claVersion} signature required for ${mentions}. Review ${claUrl} and comment "${SIGN_PHRASE}" on this PR.`
+                )
+              }
+              if (unlinkedCommits.size > 0) {
+                problems.push(
+                  `Commits without a linked GitHub account: ${[...unlinkedCommits].join(', ')}.`
+                )
+              }
+              core.setFailed(problems.join(' '))
             }
