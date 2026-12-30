@@ -16,9 +16,9 @@ on:
         type: number
         default: 5
       small_change:
-        description: Changed lines up to which an outside pull request needs no approved issue
+        description: Non-test changed lines up to which an outside pull request needs no approved issue
         type: number
-        default: 50
+        default: 100
       rules_since:
         description: Pull requests opened before this time are exempt from the limit, the issue rule and the UI comparison
         type: string
@@ -28,8 +28,6 @@ jobs:
   pr-guard:
     name: PR Guard
     runs-on: ubuntu-24.04
-    permissions:
-      pull-requests: read
     steps:
       - name: Validate the pull request
         uses: actions/github-script@v9
@@ -41,16 +39,119 @@ jobs:
           RULES_SINCE: ${{ inputs.rules_since }}
         with:
           script: |
+            const { owner, repo } = context.repo
+
+            const isMaintainerUser = (user, association) => {
+              if (!user || user.type === 'Bot') return false
+              const login = (user.login || '').toLowerCase()
+              return login === 'amigoer' || association === 'OWNER' || association === 'MEMBER'
+            }
+
+            const isTestFile = (filename) =>
+              /(^|\/)(__tests__|tests?|androidTest|ohosTest|[^/]*Tests)\//i.test(filename) ||
+              /\.(test|spec)\.[cm]?[jt]sx?$/i.test(filename) ||
+              /\.(test|spec)\.ets$/i.test(filename) ||
+              /_test\.go$/i.test(filename) ||
+              /(?:^|\/)test_[^/]+\.py$|_test\.py$/i.test(filename) ||
+              /Tests?\.(swift|kt|java|ets)$/.test(filename)
+
+            const countNonTestLines = (pr, files) => {
+              if (pr.changed_files > files.length) {
+                return {
+                  nonTestChanges: pr.additions + pr.deletions,
+                  excludedTestFiles: 0,
+                  truncated: true
+                }
+              }
+              let nonTestChanges = 0
+              let excludedTestFiles = 0
+              for (const f of files) {
+                if (isTestFile(f.filename)) {
+                  excludedTestFiles++
+                } else {
+                  nonTestChanges += (f.additions || 0) + (f.deletions || 0)
+                }
+              }
+              return { nonTestChanges, excludedTestFiles, truncated: false }
+            }
+
+            const hasMaintainerApprovalForHead = (reviews, headSha) => {
+              const decisiveStates = new Set(['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'])
+              const latestByMaintainer = new Map()
+              const sortedReviews = [...reviews].sort((a, b) => Number(a.id) - Number(b.id))
+              for (const r of sortedReviews) {
+                if (!isMaintainerUser(r.user, r.author_association)) continue
+                const state = String(r.state || '').toUpperCase()
+                if (!decisiveStates.has(state)) continue
+                const key = r.user.id != null ? String(r.user.id) : (r.user.login || '').toLowerCase()
+                latestByMaintainer.set(key, { state, commitId: r.commit_id })
+              }
+              return [...latestByMaintainer.values()].some(
+                (r) => r.state === 'APPROVED' && r.commitId === headSha
+              )
+            }
+
+            const shouldRerunForReview = (action, review) => {
+              if (!review || !isMaintainerUser(review.user, review.author_association)) return false
+              const reviewState = String(review.state || '').toUpperCase()
+              return action === 'dismissed' || reviewState === 'APPROVED' || reviewState === 'CHANGES_REQUESTED'
+            }
+
+            if (context.eventName === 'pull_request_review') {
+              const pr = context.payload.pull_request
+              const review = context.payload.review
+              if (!pr || pr.state !== 'open' || !review) return
+              if (!isMaintainerUser(review.user, review.author_association)) {
+                core.info(`Review by ${review.user?.login || 'unknown'} is not from a maintainer; skipping rerun.`)
+                return
+              }
+              if (!shouldRerunForReview(context.payload.action, review)) {
+                core.info(`Review action "${context.payload.action}" / state "${review.state}" does not affect PR Guard; skipping rerun.`)
+                return
+              }
+              try {
+                const { data: runs } = await github.rest.actions.listWorkflowRunsForRepo({
+                  owner,
+                  repo,
+                  head_sha: pr.head.sha,
+                  event: 'pull_request',
+                  per_page: 20
+                })
+                const guardRun = runs.workflow_runs.find(
+                  (r) => r.path === '.github/workflows/pr-guard.yml' && r.status === 'completed'
+                )
+                if (guardRun) {
+                  await github.rest.actions.reRunWorkflow({
+                    owner,
+                    repo,
+                    run_id: guardRun.id
+                  })
+                  core.info(`Triggered rerun of PR Guard workflow run #${guardRun.id}.`)
+                } else {
+                  core.info(`No completed PR Guard pull_request run found for ${pr.head.sha}.`)
+                }
+              } catch (err) {
+                core.warning(`Could not automatically rerun PR Guard: ${err.message}`)
+              }
+              return
+            }
+
+            if (context.eventName !== 'pull_request') {
+              core.info(`Unsupported event ${context.eventName}; skipping.`)
+              return
+            }
+
             if (!context.payload.pull_request) return
             // Read again, so that running the check once more sees an edited title, base or description.
             const { data: pr } = await github.rest.pulls.get({
-              ...context.repo,
+              owner,
+              repo,
               pull_number: context.payload.pull_request.number
             })
 
             const expectedBase = process.env.EXPECTED_BASE || 'dev'
             const allowReleasePromotion = process.env.ALLOW_RELEASE_PROMOTION === 'true'
-            const fullRepo = `${context.repo.owner}/${context.repo.repo}`
+            const fullRepo = `${owner}/${repo}`
             const isSameRepo = pr.head.repo?.full_name === fullRepo
             const isReleasePromotion =
               allowReleasePromotion &&
@@ -86,109 +187,131 @@ jobs:
               pr.user?.type === 'Bot' ||
               author.endsWith('[bot]')
             if (!isMaintainerOrBot) {
-              const strippedBody = (pr.body || '')
-                .replace(/<!--[\s\S]*?-->/g, '')
-                .split(/\r?\n/)
-                .filter((line) => {
-                  const t = line.trim()
-                  if (!t) return false
-                  if (/^#{1,6}\s/.test(t)) return false
-                  if (/^-\s*\[[ xX]\]\s/.test(t)) return false
-                  // The template's empty comparison table is not a description.
-                  if (/^\|[\s|:-]*\|$/.test(t) || /^\|\s*Before\s*\|\s*After\s*\|$/i.test(t)) return false
-                  if (/^(Closes|Fixes|Refs)\s*#?\s*$/i.test(t)) return false
-                  return true
-                })
-                .join(' ')
-                .trim()
-              if (strippedBody.length < 20) {
-                errors.push(
-                  'Please fill in the PR description: explain how logic changes work and how you verified end-to-end results, and attach Before/After screenshots or a recording for any UI change.'
-                )
-              }
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                owner,
+                repo,
+                pull_number: pr.number,
+                per_page: 100
+              })
+              const hasMaintainerApproval = hasMaintainerApprovalForHead(reviews, pr.head.sha)
 
-              if (new Date(pr.created_at) >= new Date(process.env.RULES_SINCE)) {
-                const { owner, repo } = context.repo
-
-                // Older pull requests keep their place, so only the ones past the limit fail.
-                const maxOpen = Number(process.env.MAX_OPEN)
-                const open = await github.paginate(github.rest.pulls.list, {
-                  owner,
-                  repo,
-                  state: 'open',
-                  per_page: 100
-                })
-                const earlier = open.filter((p) => p.user?.id === pr.user.id && p.number < pr.number)
-                if (earlier.length >= maxOpen) {
+              if (hasMaintainerApproval) {
+                core.info('Maintainer approval on current head commit detected; bypassing outside-PR intake checks.')
+              } else {
+                const strippedBody = (pr.body || '')
+                  .replace(/<!--[\s\S]*?-->/g, '')
+                  .split(/\r?\n/)
+                  .filter((line) => {
+                    const t = line.trim()
+                    if (!t) return false
+                    if (/^#{1,6}\s/.test(t)) return false
+                    if (/^-\s*\[[ xX]\]\s/.test(t)) return false
+                    // The template's empty comparison table is not a description.
+                    if (/^\|[\s|:-]*\|$/.test(t) || /^\|\s*Before\s*\|\s*After\s*\|$/i.test(t)) return false
+                    if (/^(Closes|Fixes|Refs)\s*#?\s*$/i.test(t)) return false
+                    return true
+                  })
+                  .join(' ')
+                  .trim()
+                if (strippedBody.length < 20) {
                   errors.push(
-                    `You already have ${earlier.length} earlier open pull requests here, and the limit is ${maxOpen}. Please finish or close some first, then edit this description to run the check again.`
+                    'Please fill in the PR description: explain how logic changes work and how you verified end-to-end results, and attach Before/After screenshots or a recording for any UI change.'
                   )
                 }
 
-                const text = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '')
+                if (new Date(pr.created_at) >= new Date(process.env.RULES_SINCE)) {
+                  // Older pull requests keep their place, so only the ones past the limit fail.
+                  const maxOpen = Number(process.env.MAX_OPEN)
+                  const open = await github.paginate(github.rest.pulls.list, {
+                    owner,
+                    repo,
+                    state: 'open',
+                    per_page: 100
+                  })
+                  const earlier = open.filter((p) => p.user?.id === pr.user.id && p.number < pr.number)
+                  if (earlier.length >= maxOpen) {
+                    errors.push(
+                      `You already have ${earlier.length} earlier open pull requests here, and the limit is ${maxOpen}. Please finish or close some first, then edit this description to run the check again.`
+                    )
+                  }
 
-                // Where each repository keeps what users see. Repositories without an interface are not listed.
-                const uiPaths = {
-                  Kettu: /^src\/(renderer\/src|shared\/theme-[^/]+)\/.*\.(tsx|css)$/,
-                  ios: /^Kettu(?![^/]*Tests\/)[^/]*\/.*\.swift$/,
-                  android: /^app\/src\/main\/(kotlin\/sh\/kettu\/android\/(ui|theme|widget)\/.*\.kt|res\/(drawable|layout|mipmap|values)[^/]*\/.*)$/,
-                  harmonyos: /^entry\/src\/main\/ets\/(components|pages|theme)\/.*\.ets$/,
-                  'browser-extension': /^src\/.*\.(css|html)$/
-                }[repo]
-                if (uiPaths) {
+                  const text = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '')
                   const files = await github.paginate(github.rest.pulls.listFiles, {
                     owner,
                     repo,
                     pull_number: pr.number,
                     per_page: 100
                   })
-                  const uiFile = files
-                    .map((f) => f.filename)
-                    .find((name) => uiPaths.test(name) && !/\.(test|spec|stories)\.tsx$/.test(name))
-                  const pictures = new Set(
-                    [
-                      ...text.matchAll(/!\[[^\]]*\]\(\s*<?(https?:\/\/[^\s)>]+)/g),
-                      ...text.matchAll(/<img\b[^>]*?\bsrc\s*=\s*["']?(https?:\/\/[^\s"'>]+)/gi)
-                    ].map((m) => m[1])
-                  )
-                  // GitHub writes an uploaded recording as a bare link on a line or in a table cell.
-                  const hasRecording =
-                    /(^|\|)\s*https:\/\/github\.com\/user-attachments\/assets\/[\w-]+\s*(\||$)/m.test(text) ||
-                    /https?:\/\/[^\s"')>]+\.(mp4|mov|webm)\b/i.test(text)
-                  const saysNoChange = /^[\s>*_-]*No visual change[*_]*\s*:[*_]*\s*\S.{9,}/im.test(text)
-                  if (uiFile && pictures.size < 2 && !hasRecording && !saysNoChange) {
-                    errors.push(
-                      `This changes the interface (${uiFile}), so the description needs a Before and an After picture, or a recording. If nothing users see changes, write a line "No visual change: <why>" instead; the reviewer checks it.`
-                    )
-                  }
-                }
 
-                const isDocs = /^docs(\(|!|:)/.test(title)
-                const isSmall = pr.additions + pr.deletions <= Number(process.env.SMALL_CHANGE)
-                if (!isDocs && !isSmall) {
-                  const refRe =
-                    /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?):?\s+(?:https:\/\/github\.com\/KettuAI\/([\w.-]+)\/issues\/|KettuAI\/([\w.-]+)#|#)(\d+)\b/gi
-                  const refs = [...text.matchAll(refRe)]
-                    .slice(0, 10)
-                    .map((m) => ({ repo: m[1] || m[2] || repo, issue_number: Number(m[3]) }))
-                  const approved = ['ready', 'good first issue', 'help wanted']
-                  let isApproved = false
-                  for (const ref of refs) {
-                    try {
-                      const { data: issue } = await github.rest.issues.get({ owner, ...ref })
-                      if (issue.pull_request) continue
-                      if (issue.labels.some((l) => approved.includes(l.name || l))) {
-                        isApproved = true
-                        break
-                      }
-                    } catch (err) {
-                      if (err.status !== 404 && err.status !== 410) throw err
+                  // Where each repository keeps what users see. Repositories without an interface are not listed.
+                  const uiPaths = {
+                    Kettu: /^src\/(renderer\/src|shared\/theme-[^/]+)\/.*\.(tsx|css)$/,
+                    ios: /^Kettu(?![^/]*Tests\/)[^/]*\/.*\.swift$/,
+                    android: /^app\/src\/main\/(kotlin\/sh\/kettu\/android\/(ui|theme|widget)\/.*\.kt|res\/(drawable|layout|mipmap|values)[^/]*\/.*)$/,
+                    harmonyos: /^entry\/src\/main\/ets\/(components|pages|theme)\/.*\.ets$/,
+                    'browser-extension': /^src\/.*\.(css|html)$/
+                  }[repo]
+                  if (uiPaths) {
+                    const uiFile = files
+                      .map((f) => f.filename)
+                      .find((name) => uiPaths.test(name) && !/\.(test|spec|stories)\.tsx$/.test(name))
+                    const pictures = new Set(
+                      [
+                        ...text.matchAll(/!\[[^\]]*\]\(\s*<?(https?:\/\/[^\s)>]+)/g),
+                        ...text.matchAll(/<img\b[^>]*?\bsrc\s*=\s*["']?(https?:\/\/[^\s"'>]+)/gi)
+                      ].map((m) => m[1])
+                    )
+                    // GitHub writes an uploaded recording as a bare link on a line or in a table cell.
+                    const hasRecording =
+                      /(^|\|)\s*https:\/\/github\.com\/user-attachments\/assets\/[\w-]+\s*(\||$)/m.test(text) ||
+                      /https?:\/\/[^\s"')>]+\.(mp4|mov|webm)\b/i.test(text)
+                    const saysNoChange = /^[\s>*_-]*No visual change[*_]*\s*:[*_]*\s*\S.{9,}/im.test(text)
+                    if (uiFile && pictures.size < 2 && !hasRecording && !saysNoChange) {
+                      errors.push(
+                        `This changes the interface (${uiFile}), so the description needs a Before and an After picture, or a recording. If nothing users see changes, write a line "No visual change: <why>" instead; the reviewer checks it.`
+                      )
                     }
                   }
-                  if (!isApproved) {
-                    errors.push(
-                      `A change of more than ${process.env.SMALL_CHANGE} lines needs an approved issue. Link one labeled "ready", "good first issue" or "help wanted" in the description, such as "Closes #123", or open an issue and wait for the maintainer to approve it.`
+
+                  const smallChange = Number(process.env.SMALL_CHANGE)
+                  const { nonTestChanges, excludedTestFiles, truncated } = countNonTestLines(pr, files)
+                  if (truncated) {
+                    core.info(
+                      `PR file list truncated (${files.length}/${pr.changed_files}); falling back to total changed lines ${nonTestChanges} (threshold: ${smallChange}).`
                     )
+                  } else {
+                    core.info(
+                      `Non-test changed lines: ${nonTestChanges} (threshold: ${smallChange}; excluded ${excludedTestFiles} test file${excludedTestFiles === 1 ? '' : 's'}).`
+                    )
+                  }
+
+                  const isDocs = /^docs(\(|!|:)/.test(title)
+                  const isSmall = nonTestChanges <= smallChange
+                  if (!isDocs && !isSmall) {
+                    const refRe =
+                      /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?):?\s+(?:https:\/\/github\.com\/KettuAI\/([\w.-]+)\/issues\/|KettuAI\/([\w.-]+)#|#)(\d+)\b/gi
+                    const refs = [...text.matchAll(refRe)]
+                      .slice(0, 10)
+                      .map((m) => ({ repo: m[1] || m[2] || repo, issue_number: Number(m[3]) }))
+                    const approved = ['ready', 'good first issue', 'help wanted']
+                    let isApproved = false
+                    for (const ref of refs) {
+                      try {
+                        const { data: issue } = await github.rest.issues.get({ owner, ...ref })
+                        if (issue.pull_request) continue
+                        if (issue.labels.some((l) => approved.includes(l.name || l))) {
+                          isApproved = true
+                          break
+                        }
+                      } catch (err) {
+                        if (err.status !== 404 && err.status !== 410) throw err
+                      }
+                    }
+                    if (!isApproved) {
+                      errors.push(
+                        `A change of more than ${process.env.SMALL_CHANGE} non-test lines needs an approved issue (or a maintainer approval). Link one labeled "ready", "good first issue" or "help wanted" in the description, such as "Closes #123", or open an issue and wait for the maintainer to approve it.`
+                      )
+                    }
                   }
                 }
               }
